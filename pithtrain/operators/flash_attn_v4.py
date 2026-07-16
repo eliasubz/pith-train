@@ -35,19 +35,28 @@ def _mha_bwd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o: torch.Tensor,
 def _(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o: torch.Tensor, lse: torch.Tensor, do: torch.Tensor, softmax_scale: float, causal: bool, window_size_left: Optional[int], window_size_right: Optional[int]):
     return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
 
+def _sink_bwd(sink: torch.Tensor, lse: torch.Tensor, out: torch.Tensor, dout: torch.Tensor) -> torch.Tensor:
+    dtype = sink.dtype
+    dot = (dout.float() * out.float()).sum(-1).transpose(-1, -2)
+    sink = sink.float().view(*([1] * (lse.ndim - 2)), -1, 1)
+    grad = -torch.exp(sink - lse.float()) * dot
+    return grad.movedim(-2, 0).flatten(1).sum(1).to(dtype)
+
 def _mha_setup_context(ctx: torch.autograd.function.FunctionCtx, inputs: Tuple, output: Tuple) -> None:
     q, k, v, softmax_scale, causal, window_size_left, window_size_right, learnable_sink = inputs
     o, lse = output
-    ctx.save_for_backward(q, k, v, o, lse)
+    sink = learnable_sink if learnable_sink is not None else q.new_empty(0)
+    ctx.save_for_backward(q, k, v, o, lse, sink)
     ctx.softmax_scale = softmax_scale
     ctx.causal = causal
     ctx.window_size_left = window_size_left
     ctx.window_size_right = window_size_right
 
 def _mha_backward(ctx: torch.autograd.function.FunctionCtx, grad_o: torch.Tensor, grad_lse: torch.Tensor) -> Tuple:
-    q, k, v, o, lse = ctx.saved_tensors
+    q, k, v, o, lse, sink = ctx.saved_tensors
     dq, dk, dv = _mha_bwd(q, k, v, o, lse, grad_o, ctx.softmax_scale, ctx.causal, ctx.window_size_left, ctx.window_size_right)
-    return dq, dk, dv, None, None, None, None, None
+    dsink = _sink_bwd(sink, lse, o, grad_o) if sink.numel() else None
+    return dq, dk, dv, None, None, None, None, dsink
 
 _mha_fwd.register_autograd(_mha_backward, setup_context=_mha_setup_context)
 
@@ -79,7 +88,8 @@ def _(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o: torch.Tensor, lse: t
 def _varlen_setup_context(ctx: torch.autograd.function.FunctionCtx, inputs: Tuple, output: Tuple) -> None:
     q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, causal, window_size_left, window_size_right, learnable_sink = inputs
     o, lse = output
-    ctx.save_for_backward(q, k, v, o, lse, cu_seqlens_q, cu_seqlens_k)
+    sink = learnable_sink if learnable_sink is not None else q.new_empty(0)
+    ctx.save_for_backward(q, k, v, o, lse, cu_seqlens_q, cu_seqlens_k, sink)
     ctx.max_seqlen_q = max_seqlen_q
     ctx.max_seqlen_k = max_seqlen_k
     ctx.softmax_scale = softmax_scale
@@ -88,9 +98,10 @@ def _varlen_setup_context(ctx: torch.autograd.function.FunctionCtx, inputs: Tupl
     ctx.window_size_right = window_size_right
 
 def _varlen_backward(ctx: torch.autograd.function.FunctionCtx, grad_o: torch.Tensor, grad_lse: torch.Tensor) -> Tuple:
-    q, k, v, o, lse, cu_seqlens_q, cu_seqlens_k = ctx.saved_tensors
+    q, k, v, o, lse, cu_seqlens_q, cu_seqlens_k, sink = ctx.saved_tensors
     dq, dk, dv = _varlen_bwd(q, k, v, o, lse, grad_o, cu_seqlens_q, cu_seqlens_k, ctx.max_seqlen_q, ctx.max_seqlen_k, ctx.softmax_scale, ctx.causal, ctx.window_size_left, ctx.window_size_right)
-    return dq, dk, dv, None, None, None, None, None, None, None, None, None
+    dsink = _sink_bwd(sink, lse, o, grad_o) if sink.numel() else None
+    return dq, dk, dv, None, None, None, None, None, None, None, None, dsink
 
 _varlen_fwd.register_autograd(_varlen_backward, setup_context=_varlen_setup_context)
 
